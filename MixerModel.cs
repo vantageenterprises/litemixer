@@ -405,6 +405,20 @@ public sealed class MixerModel : ObservableObject, IDisposable
         StreamChanged?.Invoke();
     }
 
+    /// <summary>
+    /// An app that used to show under its sound engine's name (such as "Microsoft Edge WebView2") keeps the channel,
+    /// volume and hiding chosen under that name until the user changes them for the app itself.
+    /// </summary>
+    void InheritFromHost(SessionInfo session)
+    {
+        if (session.HostKey is not { } host) return;
+        var changed = false;
+        if (!_s.Assignments.ContainsKey(session.Key) && _s.Assignments.TryGetValue(host, out var channel)) { _s.Assignments[session.Key] = channel; changed = true; }
+        if (!_s.AppVolumes.ContainsKey(session.Key) && _s.AppVolumes.TryGetValue(host, out var volume)) { _s.AppVolumes[session.Key] = volume; changed = true; }
+        if (!_s.HiddenApps.Contains(session.Key) && _s.HiddenApps.Contains(host)) { _s.HiddenApps.Add(session.Key); changed = true; }
+        if (changed) QueueSave();
+    }
+
     /// <summary>Remembers where a new app belongs. Apps the user placed are never looked at, and the answer isn't saved, so it stays a suggestion.</summary>
     internal void SortApp(string key, string? path)
     {
@@ -749,6 +763,7 @@ public sealed class MixerModel : ObservableObject, IDisposable
             seen.Add(session.InstanceId);
             if (_knownSessions.Add(session.InstanceId))
             {
+                InheritFromHost(session);
                 SortApp(session.Key, session.Path);
                 ApplyVolume(session);
             }

@@ -17,6 +17,9 @@ internal sealed class SessionInfo
     public required bool IsSystem { get; init; }
     /// <summary>Full exe path when Windows allows reading it (used for the chip icon).</summary>
     public string? Path { get; init; }
+    /// <summary>The engine process that actually plays the sound, when it was traced to the app that started it
+    /// (msedgewebview2 for WebView2 apps), so settings saved under that name still apply.</summary>
+    public string? HostKey { get; init; }
 
     public ISimpleAudioVolume? Volume => Com as ISimpleAudioVolume;
     public IAudioMeterInformation? Meter => Com as IAudioMeterInformation;
@@ -38,7 +41,7 @@ internal sealed class AudioEngine : IDisposable
     readonly Dictionary<string, IAudioSessionManager2> _managers = new();
     readonly Dictionary<string, IAudioEndpointVolume> _endpointVolumes = new();
     readonly Dictionary<string, IAudioMeterInformation> _endpointMeters = new();
-    readonly Dictionary<uint, (string Key, string Name, string? Path)?> _processes = new();
+    readonly Dictionary<uint, (string Key, string Name, string? Path, string? HostKey)?> _processes = new();
     readonly uint _ownPid = (uint)Environment.ProcessId;
     IPolicyConfig? _policy;
 
@@ -180,7 +183,7 @@ internal sealed class AudioEngine : IDisposable
         if (pid == _ownPid) return null;
 
         bool isSystem = control.IsSystemSoundsSession() == SystemSoundsSession;
-        var identity = isSystem ? ("#system", "System Sounds", null) : Identify(pid);
+        var identity = isSystem ? ("#system", "System Sounds", null, null) : Identify(pid);
         // audiodg hosts driver-level audio effects; it is not an app.
         if (identity == null || identity.Value.Key == "audiodg") return null;
 
@@ -194,35 +197,71 @@ internal sealed class AudioEngine : IDisposable
             Name = identity.Value.Name,
             IsSystem = isSystem,
             Path = identity.Value.Path,
+            HostKey = identity.Value.HostKey,
         };
     }
 
-    (string Key, string Name, string? Path)? Identify(uint pid)
+    /// <summary>
+    /// Engines that play sound for the app that started them. WebView2 apps would all show
+    /// as "Microsoft Edge WebView2", so the sound is credited to the app at the top of the chain instead.
+    /// </summary>
+    static readonly HashSet<string> SoundHosts = new(["msedgewebview2"], StringComparer.OrdinalIgnoreCase);
+
+    (string Key, string Name, string? Path, string? HostKey)? Identify(uint pid)
     {
         if (_processes.TryGetValue(pid, out var cached)) return cached;
 
-        (string Key, string Name, string? Path)? result = null;
+        (string Key, string Name, string? Path, string? HostKey)? result = null;
+        if (Named(pid) is { } own)
+        {
+            result = (own.Key, own.Name, own.Path, null);
+            if (SoundHosts.Contains(own.Key) && OwnerOf(pid) is { } owner)
+                result = (owner.Key, owner.Name, owner.Path, own.Key);
+        }
+
+        _processes[pid] = result;
+        return result;
+    }
+
+    /// <summary>The first process up the chain that isn't a sound host: the app the engine plays for.</summary>
+    static (string Key, string Name, string? Path)? OwnerOf(uint pid)
+    {
+        var parents = StreamMix.ReadParents();
+        for (var i = 0; i < 6; i++)
+        {
+            if (!parents.TryGetValue(pid, out var parent) || parent == 0 || parent == pid) return null;
+            // A process id can be reused once its process ends; a "parent" started after the child isn't the real one.
+            if (Started(parent) is { } p && Started(pid) is { } c && p > c) return null;
+            pid = parent;
+            var named = Named(pid);
+            if (named == null) return null;
+            if (!SoundHosts.Contains(named.Value.Key)) return named;
+        }
+        return null;
+    }
+
+    static DateTime? Started(uint pid)
+    {
+        try { using var p = Process.GetProcessById((int)pid); return p.StartTime; } catch { return null; }
+    }
+
+    static (string Key, string Name, string? Path)? Named(uint pid)
+    {
         var path = QueryProcessPath(pid);
         if (path != null)
         {
             var exe = Path.GetFileNameWithoutExtension(path);
             string? description = null;
             try { description = FileVersionInfo.GetVersionInfo(path).FileDescription?.Trim(); } catch { }
-            result = (exe.ToLowerInvariant(), string.IsNullOrWhiteSpace(description) ? exe : description, path);
+            return (exe.ToLowerInvariant(), string.IsNullOrWhiteSpace(description) ? exe : description, path);
         }
-        else
+        // Protected processes (some anti-cheat games) refuse OpenProcess; fall back to the process list.
+        try
         {
-            // Protected processes (some anti-cheat games) refuse OpenProcess; fall back to the process list.
-            try
-            {
-                using var process = Process.GetProcessById((int)pid);
-                result = (process.ProcessName.ToLowerInvariant(), process.ProcessName, null);
-            }
-            catch { }
+            using var process = Process.GetProcessById((int)pid);
+            return (process.ProcessName.ToLowerInvariant(), process.ProcessName, null);
         }
-
-        _processes[pid] = result;
-        return result;
+        catch { return null; }
     }
 
     public void PruneProcessCache(HashSet<uint> livePids)
